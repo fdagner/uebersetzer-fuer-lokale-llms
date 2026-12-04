@@ -12,7 +12,7 @@
  *
  * Beispiel-Adressen (mit oder ohne /v1 am Ende – beides wird akzeptiert):
  *   'http://127.0.0.1:1234'      LM Studio auf demselben Rechner
- *   'http://192.168.178.20:1234' LM Studio im lokalen Netzwerk
+ *   'http://192.168.1.50:1234'   LM Studio im lokalen Netzwerk
  *   'http://127.0.0.1:11434'     Ollama auf demselben Rechner
  *
  * 'kind' steuert, welche API angesprochen wird:
@@ -27,9 +27,9 @@ return [
             'kind' => 'lmstudio',
             // Basis-URL; ein /v1 am Ende ist erlaubt und wird intern entfernt
             // (die API-Pfade werden selbst angehängt).
-            'base' => 'http://192.168.178.20:1234/v1',
+            'base' => 'http://127.0.0.1:1234/v1',
             // Wird nur benutzt, wenn im Frontend noch nichts gewählt wurde.
-            'default_model' => 'thinkingmachines/inkling-2-mini',
+            'default_model' => '',
         ],
         'ollama' => [
             'label' => 'Ollama',

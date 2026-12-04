@@ -95,8 +95,8 @@ return [
         'lmstudio' => [
             'label' => 'LM Studio',
             'kind' => 'lmstudio',
-            'base' => 'http://192.168.178.20:1234/v1',
-            'default_model' => 'thinkingmachines/inkling-2-mini',
+            'base' => 'http://127.0.0.1:1234/v1',
+            'default_model' => '',
         ],
         'ollama' => [
             'label' => 'Ollama',
@@ -137,7 +137,7 @@ Konfiguration steht nur der Startwert.
 - **`base`** — Basis-URL des Servers. Ein `/v1` am Ende ist **optional** und wird
   intern entfernt (die API-Pfade werden selbst angehängt):
   - `http://127.0.0.1:1234` oder `http://127.0.0.1:1234/v1` — LM Studio lokal
-  - `http://192.168.178.20:1234/v1` — LM Studio im LAN
+  - `http://192.168.1.50:1234/v1` — LM Studio im LAN (Beispiel)
   - `http://127.0.0.1:11434` — Ollama
 - **`kind`** — `lmstudio` oder `ollama` (steuert API-Pfade und Reasoning-Verhalten).
 - **`default_model`** — Startwert, falls im Frontend noch nichts gewählt wurde.
