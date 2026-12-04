@@ -54,6 +54,8 @@ $payload = [
     ],
     'max_tokens' => 1200,
     'temperature' => 0.3,
+    // Streamen: Verbindungsabbrüche des Clients prüfen (s. translate.php)
+    'stream' => true,
 ];
 
 // Reasoning-Schalter: "off" => kleinste unterstützte Reasoning-Stufe
@@ -65,30 +67,62 @@ if ($reasoning === 'off') {
     }
 }
 
+// Streaming-Antwort – siehe translate.php
+$content = '';
+$buffer = '';
+$aborted = false;
+
 $ch = curl_init($LM_BASE . '/chat/completions');
 curl_setopt_array($ch, [
     CURLOPT_POST => true,
     CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
     CURLOPT_POSTFIELDS => json_encode($payload),
-    CURLOPT_RETURNTRANSFER => true,
+    CURLOPT_RETURNTRANSFER => false,
     CURLOPT_TIMEOUT => $config['timeout_synonyms'],
+    CURLOPT_WRITEFUNCTION => function ($ch, $data) use (&$content, &$buffer, &$aborted) {
+        if (connection_aborted()) {
+            $aborted = true;
+            return 0; // Abbruch – LM Studio stoppt die Generierung
+        }
+        $buffer .= $data;
+        $lines = explode("\n", $buffer);
+        $buffer = array_pop($lines);
+        foreach ($lines as $line) {
+            $line = trim($line);
+            if ($line === '' || $line === 'data: [DONE]') {
+                continue;
+            }
+            if (strncmp($line, 'data: ', 6) === 0) {
+                $chunk = json_decode(substr($line, 6), true);
+                if (is_array($chunk)) {
+                    $delta = $chunk['choices'][0]['delta']['content'] ?? null;
+                    if (is_string($delta) && $delta !== '') {
+                        $content .= $delta;
+                        continue;
+                    }
+                    // Fallback: nicht gestreamte Antwort mit message.content
+                    $msgContent = $chunk['choices'][0]['message']['content'] ?? null;
+                    if (is_string($msgContent) && $msgContent !== '') {
+                        $content .= $msgContent;
+                    }
+                }
+            }
+        }
+        return strlen($data);
+    },
 ]);
-$raw = curl_exec($ch);
+$ok = curl_exec($ch);
 $errno = curl_errno($ch);
 $err = curl_error($ch);
 curl_close($ch);
 
-if ($errno || $raw === false) {
-    fail(502, 'Language model unavailable' . ($err ? ": $err" : ''));
+if ($aborted) {
+    // Client hat die Anfrage abgebrochen – nichts zu senden, leise beenden.
+    exit;
 }
 
-$response = json_decode($raw, true);
-$content = is_array($response) && isset($response['choices'][0]['message']['content'])
-    ? $response['choices'][0]['message']['content']
-    : '';
-
-if (!is_string($content) || trim($content) === '') {
-    fail(502, 'Empty response from language model');
+if (!$ok || $errno || $content === '') {
+    fail(502, 'Language model unavailable' . ($err ? ": $err" : ''));
 }
 
 // Try direct parse first, then extract the outermost JSON object.

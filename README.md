@@ -15,6 +15,7 @@ nötig.
    - **Alternatives** – 3–5 Synonyme / Alternativen, Klick ersetzt das Wort
    - **Dictionary** – kurze Definition in der Zielsprache
 4. Undo/Redo, Feedback (Daumen hoch/runter, localStorage), Kopieren und Teilen
+5. Abbruch der laufenden Übersetzung über den Abbrechen-Button im Zielfeld
 
 ## Reasoning-Schalter
 
@@ -27,6 +28,19 @@ für manche Modelle ab (nur Stufen `low`, `medium`,
 `high`, `xhigh` sind erlaubt). Der Schalter „aus“ senkt daher die Reasoning-Stufe auf die
 kleinste unterstützte Stufe (bei manchen Modellen `low`), was zu deutlich schnelleren Antworten führt.
 Bei Schalter-Modellen (`off`/`on`) wird `off` gesendet.
+
+## Abbruchfunktion
+
+Während einer Übersetzung erscheint im Zielfeld ein **Abbrechen**-Button (stoppt die Anzeige „Wird übersetzt …“).
+Beim Klick:
+
+- wird die Frontend-Anfrage per `AbortController` abgebrochen,
+- beendet der PHP-Proxy die laufende Anfrage an das Modell (Streaming + Prüfung des
+  Client-Verbindungsabbruchs), sodass LM Studio die Generierung sofort stoppt.
+
+Das Zielfeld zeigt danach neutral „Abgebrochen“ — kein Fehler, kein History-Eintrag.
+Achtung: „Sofort stoppen“ ist best-effort — ist das Modell gerade mit der Verarbeitung
+des Prompts beschäftigt, endet es erst nach dem Prompt (LM-Studio-Verhalten).
 
 ## Architektur
 

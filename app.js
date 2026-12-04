@@ -58,7 +58,9 @@
   const DEBOUNCE_MS = 600;
   let debounceTimer = null;
   let translateRequestId = 0;
+  let translateAbort = null;   // AbortController für die laufende Übersetzung
   let synonymRequestId = 0;
+  let synonymAbort = null;     // AbortController für laufende Synonym-Anfrage
   let tokens = []; // current target tokens (parallel to targetText)
 
   /* ---------- Helpers ---------- */
@@ -195,10 +197,40 @@
   function setTargetLoading() {
     tokens = [];
     targetText.innerHTML = '';
+    const row = document.createElement('span');
+    row.className = 'loading-row';
     const s = document.createElement('span');
     s.className = 'loading';
     s.textContent = 'Wird übersetzt …';
+    row.appendChild(s);
+    const cancel = document.createElement('button');
+    cancel.className = 'cancel-btn';
+    cancel.type = 'button';
+    cancel.title = 'Abbrechen';
+    cancel.setAttribute('aria-label', 'Abbrechen');
+    cancel.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" fill="currentColor" aria-hidden="true"><rect x="6" y="6" width="12" height="12" rx="2"/></svg>';
+    cancel.addEventListener('click', e => {
+      e.stopPropagation();
+      cancelTranslation();
+    });
+    row.appendChild(cancel);
+    targetText.appendChild(row);
+  }
+
+  function showTargetCancelled() {
+    tokens = [];
+    targetText.innerHTML = '';
+    const s = document.createElement('span');
+    s.className = 'cancelled-msg';
+    s.textContent = 'Abgebrochen';
     targetText.appendChild(s);
+  }
+
+  function cancelTranslation() {
+    if (translateAbort) {
+      translateAbort.abort();
+      translateAbort = null;
+    }
   }
 
   function setTargetError(msg) {
@@ -278,12 +310,17 @@
 
   async function doTranslate(text) {
     const requestId = ++translateRequestId;
+    // laufende Anfrage abbrechen und neue starten
+    if (translateAbort) { translateAbort.abort(); translateAbort = null; }
+    const controller = new AbortController();
+    translateAbort = controller;
     setTargetLoading();
     try {
       const res = await fetch('api/translate.php', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ text, source: state.sourceLang, target: state.targetLang, reasoning: state.reasoning ? 'on' : 'off' }),
+        signal: controller.signal,
       });
       const data = await res.json().catch(() => ({}));
       if (requestId !== translateRequestId) return; // stale
@@ -303,8 +340,15 @@
       pushHistory();
       updateFeedbackButtons();
     } catch (err) {
-      if (requestId !== translateRequestId) return;
-      setTargetError('Verbindungsfehler – LibreTranslate nicht erreichbar.');
+      if (requestId !== translateRequestId) return; // veraltet
+      if (err && err.name === 'AbortError') {
+        // Abbruch durch den Nutzer – neutrale Meldung, kein Fehler
+        state.targetText = '';
+        showTargetCancelled();
+        updateFeedbackButtons();
+        return;
+      }
+      setTargetError('Verbindungsfehler – LM Studio nicht erreichbar.');
       updateFeedbackButtons();
     }
   }
@@ -341,6 +385,8 @@
     popup.hidden = true;
     document.querySelectorAll('.target-text .word.selected').forEach(el => el.classList.remove('selected'));
     state.currentWord = null;
+    // laufende Synonym-Anfrage abbrechen (Modell wird nicht weiter belastet)
+    if (synonymAbort) { synonymAbort.abort(); synonymAbort = null; }
   }
 
   function setPopupTab(tab) {
@@ -352,6 +398,9 @@
 
   function fetchSynonyms(word) {
     const requestId = ++synonymRequestId;
+    if (synonymAbort) { synonymAbort.abort(); synonymAbort = null; }
+    const controller = new AbortController();
+    synonymAbort = controller;
     const lang = state.targetLang;
     const key = `${word.toLowerCase()}::${lang}::${state.reasoning ? 'on' : 'off'}`;
     const cached = state.synonymCache.get(key);
@@ -380,6 +429,7 @@
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ word, lang, reasoning: state.reasoning ? 'on' : 'off' }),
+      signal: controller.signal,
     })
       .then(r => r.json().then(d => ({ ok: r.ok, data: d })))
       .then(({ ok, data }) => {
@@ -400,8 +450,9 @@
         state.synonymCache.set(key, entry);
         renderSynonyms(entry);
       })
-      .catch(() => {
+      .catch(err => {
         if (isStale()) return;
+        if (err && err.name === 'AbortError') return; // bewusst abgebrochen – stumm
         alternativesStatus.textContent = 'Verbindungsfehler';
         alternativesStatus.className = 'popup-status error';
         dictionaryStatus.textContent = 'Verbindungsfehler';
