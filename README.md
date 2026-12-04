@@ -1,13 +1,13 @@
 # Übersetzer (LM Studio)
 
-Eine Google-Translate-ähnliche Web-App: Text links eingeben, Übersetzung rechts sehen,
+Eine Translate-Web-App: Text links eingeben, Übersetzung rechts sehen,
 Wörter im Zieltext anklicken und Synonyme bzw. eine Wörterbuchdefinition anzeigen lassen.
 
 Alle Übersetzungen, Erkennungen und Synonyme laufen über **LM Studio** (OpenAI-kompatibles
 Chat-Completions-API). Es wird **kein** externes Übersetzungs-Backend (z. B. LibreTranslate)
 nötig.
 
-## Screenshot-Ablauf
+## Ablauf
 
 1. Quelltext eingeben → Sprache wird automatisch erkannt („German (detected)“)
 2. Übersetzung erscheint debounced (~600 ms nach dem Tippen) rechts
@@ -16,13 +16,26 @@ nötig.
    - **Dictionary** – kurze Definition in der Zielsprache
 4. Undo/Redo, Feedback (Daumen hoch/runter, localStorage), Kopieren und Teilen
 
+## Reasoning-Schalter
+
+Rechts oben im Kopfbereich sitzt ein Schalter „Reasoning“ (an = Default). Er wirkt auf alle
+Anfragen an das Modell (Übersetzung **und** Synonyme) und wird in `localStorage`
+(`translator.reasoning`) gespeichert.
+
+**Wichtig:** Voll „aus“ ist **nicht** bei allen Modellen möglich — LM Studio lehnt `reasoning: "off"` 
+für manche Modelle ab (nur Stufen `low`, `medium`,
+`high`, `xhigh` sind erlaubt). Der Schalter „aus“ senkt daher die Reasoning-Stufe auf die
+kleinste unterstützte Stufe (bei manchen Modellen `low`), was zu deutlich schnelleren Antworten führt.
+Bei Schalter-Modellen (`off`/`on`) wird `off` gesendet.
+
 ## Architektur
 
 ```
 index.html        Gerüst (Tabs, Sprachleiste, Quell-/Ziel-Panels, Pop-up, Untermenü)
 style.css         Screenshot-nahe Optik, Dark Mode (Default) + Light Mode (umschaltbar, localStorage)
 app.js            Frontend-Logik (Debounce, Wort-Renderer, Pop-up, History, Feedback, Copy/Share)
-api/config.php    ⭐ Zentrale Konfiguration: LM-Studio-Adresse, Modell, Timeouts
+api/config.php    ⭐ Zentrale Konfiguration: LM-Studio-Adresse, Modell, Timeouts voreingestellt
+api/reasoning.php  Hilfsfunktion: Reasoning-Stufe für den Schalter ermitteln
 api/translate.php  Übersetzung + Sprach-Erkennung via LM Studio
 api/synonyms.php  Synonyme + Definition via LM Studio
 api/languages.php Statische Sprachliste (liefert { languages: [...] })
@@ -33,7 +46,7 @@ Die App ist eine statische Seite + kleine PHP-Endpunkte (kein Build-Schritt, kei
 Die PHP-Endpunkte wirken als Proxy, damit die LM-Studio-Adresse serverseitig bleibt
 (kein CORS, keine URL im Browser).
 
-## LM-Studio-Anbindung — hier andere Adressen eintragen
+## Statt LM-Studio-Anbindung: hier andere Adressen eintragen
 
 **Die einzige Stelle, die du anpassen musst, ist: `api/config.php`**
 
@@ -74,47 +87,11 @@ return [
 
 Danach einfach den Browser neu laden — die Datei wird bei jedem Request neu eingelesen.
 
-### Wie der Aufruf im Code abläuft
-
-**`api/translate.php`** (POST `{ "text": "...", "source": "auto"|"de"|..., "target": "en" }`):
-1. `$config = require __DIR__ . '/config.php';` — liest die Adresse aus `config.php`
-2. Baut System-/User-Prompt (Auto-Erkennung oder explizite Quelle) und Payload
-   (`max_tokens: 3000`, `temperature: 0.2`)
-3. `curl_init($LM_BASE . '/chat/completions')` — POST mit `Content-Type: application/json`
-4. Parst die Antwort robust (direkter JSON-Decode → Extraktion der äußeren Klammern →
-   zeilenweiser Fallback) und gibt `{ "translatedText": "...", "detectedLanguage": "de", "source": "de" }` zurück
-
-**`api/synonyms.php`** (POST `{ "word": "...", "lang": "en" }`):
-1. Gleiche Config-Einbindung
-2. Prompt fragt nach striktem JSON `{"alternatives":[...],"dictionary":"..."}`
-   (`max_tokens: 1200`, `temperature: 0.3`)
-3. `curl_init($LM_BASE . '/chat/completions')` — gleiche Methode
-4. Gibt `{ "alternatives": ["..."], "dictionary": "..." }` zurück
-   (das Wort selbst wird gefiltert, max. 5 Alternativen)
-
-> Hinweis: LM Studio akzeptiert hier **kein** `response_format: {"type":"json_object"}`
-> — stattdessen wird das JSON-Format rein über den Prompt erzwungen.
-
 ## Anforderungen
 
-- PHP 8.1+ mit `curl`-Erweiterung (z. B. MAMP: `/Applications/MAMP/bin/php/php8.3.9/bin/php`)
-- Apache/HTTP-Server mit DocumentRoot auf `Sites/` (oder beliebigem Pfad, siehe unten)
-- LM Studio im Hintergrund mit `thinkingmachines/inkling-2-mini` (oder einem anderen Modell) geladen
-
-## Lokal starten (MAMP)
-
-```bash
-# Apache serviert die Seite unter http://localhost/translator/
-# LM Studio muss unter der Adresse aus api/config.php erreichbar sein
-```
-
-## API-Endpunkte (intern)
-
-| Endpunkt               | Methode | Eingabe                                   | Ausgabe                                       |
-|------------------------|---------|-------------------------------------------|-----------------------------------------------|
-| `api/languages.php`    | GET     | –                                         | `{ "languages": [{ code, name, targets }] }`  |
-| `api/translate.php`    | POST    | `{ text, source, target }`                | `{ translatedText, detectedLanguage, source }`|
-| `api/synonyms.php`     | POST    | `{ word, lang }`                          | `{ alternatives: [...], dictionary: "..." }`  |
+- PHP 8.1+ mit `curl`-Erweiterung (z. B. MAMP)
+- Apache/HTTP-Server mit DocumentRoot
+- z. B. LM Studio im Hintergrund mit einem geladenen Modell
 
 ## Hinweise
 

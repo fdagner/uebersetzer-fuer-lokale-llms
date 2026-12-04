@@ -19,6 +19,7 @@
   const copyBtn = document.getElementById('copyBtn');
   const shareBtn = document.getElementById('shareBtn');
   const popup = document.getElementById('popup');
+  const reasoningSwitch = document.getElementById('reasoningSwitch');
   const popupClose = document.getElementById('popupClose');
   const popupTabs = popup.querySelectorAll('.popup-tab');
   const alternativesPanel = document.getElementById('alternativesPanel');
@@ -43,7 +44,16 @@
     currentPopupTab: 'alternatives',
     synonymCache: new Map(),     // key: word+lang -> {alternatives, dictionary}
     feedback: loadFeedback(),    // { 'hash': 'up'|'down' }
+    reasoning: loadReasoning(),  // true = Reasoning aktiv
   };
+
+  function loadReasoning() {
+    try { return localStorage.getItem('translator.reasoning') !== 'off'; }
+    catch { return true; }
+  }
+  function saveReasoning() {
+    try { localStorage.setItem('translator.reasoning', state.reasoning ? 'on' : 'off'); } catch {}
+  }
 
   const DEBOUNCE_MS = 600;
   let debounceTimer = null;
@@ -273,7 +283,7 @@
       const res = await fetch('api/translate.php', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text, source: state.sourceLang, target: state.targetLang }),
+        body: JSON.stringify({ text, source: state.sourceLang, target: state.targetLang, reasoning: state.reasoning ? 'on' : 'off' }),
       });
       const data = await res.json().catch(() => ({}));
       if (requestId !== translateRequestId) return; // stale
@@ -343,7 +353,7 @@
   function fetchSynonyms(word) {
     const requestId = ++synonymRequestId;
     const lang = state.targetLang;
-    const key = `${word.toLowerCase()}::${lang}`;
+    const key = `${word.toLowerCase()}::${lang}::${state.reasoning ? 'on' : 'off'}`;
     const cached = state.synonymCache.get(key);
 
     alternativesList.innerHTML = '';
@@ -369,7 +379,7 @@
     fetch('api/synonyms.php', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ word, lang }),
+      body: JSON.stringify({ word, lang, reasoning: state.reasoning ? 'on' : 'off' }),
     })
       .then(r => r.json().then(d => ({ ok: r.ok, data: d })))
       .then(({ ok, data }) => {
@@ -620,6 +630,32 @@
     applyTheme(currentTheme());
     themeToggle.addEventListener('click', () => {
       applyTheme(currentTheme() === 'light' ? 'dark' : 'light');
+    });
+  }
+
+  /* ---------- Reasoning toggle ---------- */
+  function applyReasoning() {
+    if (!reasoningSwitch) return;
+    const on = state.reasoning !== false;
+    reasoningSwitch.setAttribute('aria-checked', String(on));
+    reasoningSwitch.title = on ? 'Reasoning des Modells deaktivieren' : 'Reasoning des Modells aktivieren';
+    reasoningSwitch.setAttribute('aria-label', reasoningSwitch.title);
+  }
+  if (reasoningSwitch) {
+    applyReasoning();
+    reasoningSwitch.addEventListener('click', e => {
+      e.stopPropagation(); // Klick nicht als „außen“ werten – Popup bleibt offen
+      state.reasoning = !(state.reasoning !== false);
+      saveReasoning();
+      applyReasoning();
+      // Aktuelle Übersetzung mit dem neuen Schalter neu holen
+      if (state.sourceText) {
+        doTranslate(state.sourceText);
+      }
+      // Offene Synonym-Popups neu laden, damit der Cache passt
+      if (!popup.hidden && state.currentWord) {
+        fetchSynonyms(state.currentWord.word);
+      }
     });
   }
 

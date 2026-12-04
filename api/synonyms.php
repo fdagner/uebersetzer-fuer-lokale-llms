@@ -10,6 +10,7 @@ header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
 
 $config = require __DIR__ . '/config.php';
+require_once __DIR__ . '/reasoning.php';
 $LM_BASE = $config['lm_base'];
 $MODEL = $config['model'];
 
@@ -54,6 +55,15 @@ $payload = [
     'max_tokens' => 1200,
     'temperature' => 0.3,
 ];
+
+// Reasoning-Schalter: "off" => kleinste unterstützte Reasoning-Stufe
+$reasoning = isset($body['reasoning']) && is_string($body['reasoning']) ? strtolower($body['reasoning']) : 'on';
+if ($reasoning === 'off') {
+    $effort = resolveReasoningEffort($LM_BASE, $MODEL);
+    if ($effort !== null) {
+        $payload['reasoning_effort'] = $effort;
+    }
+}
 
 $ch = curl_init($LM_BASE . '/chat/completions');
 curl_setopt_array($ch, [
