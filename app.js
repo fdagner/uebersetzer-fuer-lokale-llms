@@ -1,0 +1,655 @@
+(() => {
+  'use strict';
+
+  /* ---------- Elements ---------- */
+  const sourceText = document.getElementById('sourceText');
+  const targetText = document.getElementById('targetText');
+  const clearBtn = document.getElementById('clearBtn');
+  const swapBtn = document.getElementById('swapBtn');
+  const sourceBtn = document.getElementById('sourceBtn');
+  const targetBtn = document.getElementById('targetBtn');
+  const sourceLabel = document.getElementById('sourceLabel');
+  const targetLabel = document.getElementById('targetLabel');
+  const sourceDropdown = document.getElementById('sourceDropdown');
+  const targetDropdown = document.getElementById('targetDropdown');
+  const undoBtn = document.getElementById('undoBtn');
+  const redoBtn = document.getElementById('redoBtn');
+  const thumbsUp = document.getElementById('thumbsUp');
+  const thumbsDown = document.getElementById('thumbsDown');
+  const copyBtn = document.getElementById('copyBtn');
+  const shareBtn = document.getElementById('shareBtn');
+  const popup = document.getElementById('popup');
+  const popupClose = document.getElementById('popupClose');
+  const popupTabs = popup.querySelectorAll('.popup-tab');
+  const alternativesPanel = document.getElementById('alternativesPanel');
+  const dictionaryPanel = document.getElementById('dictionaryPanel');
+  const alternativesList = document.getElementById('alternativesList');
+  const alternativesStatus = document.getElementById('alternativesStatus');
+  const dictionaryWord = document.getElementById('dictionaryWord');
+  const dictionaryDefinition = document.getElementById('dictionaryDefinition');
+  const dictionaryStatus = document.getElementById('dictionaryStatus');
+
+  /* ---------- State ---------- */
+  const state = {
+    sourceLang: 'auto',          // 'auto' or a code
+    targetLang: 'en',
+    detectedLanguage: null,      // last detected source code
+    sourceText: '',
+    targetText: '',
+    languages: [],               // [{code,name,targets}]
+    history: [],                 // stack of snapshots
+    historyIndex: -1,
+    currentWord: null,           // {word, index, raw, clean}
+    currentPopupTab: 'alternatives',
+    synonymCache: new Map(),     // key: word+lang -> {alternatives, dictionary}
+    feedback: loadFeedback(),    // { 'hash': 'up'|'down' }
+  };
+
+  const DEBOUNCE_MS = 600;
+  let debounceTimer = null;
+  let translateRequestId = 0;
+  let synonymRequestId = 0;
+  let tokens = []; // current target tokens (parallel to targetText)
+
+  /* ---------- Helpers ---------- */
+  function loadFeedback() {
+    try { return JSON.parse(localStorage.getItem('translator.feedback')) || {}; }
+    catch { return {}; }
+  }
+  function saveFeedback() {
+    try { localStorage.setItem('translator.feedback', JSON.stringify(state.feedback)); } catch {}
+  }
+  function feedbackKey(text) {
+    let h = 0;
+    for (let i = 0; i < text.length; i++) h = (h * 31 + text.charCodeAt(i)) | 0;
+    return String(h);
+  }
+  function escapeHtml(s) {
+    return s.replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  }
+  function langName(code) {
+    const l = state.languages.find(x => x.code === code);
+    return l ? l.name : code;
+  }
+
+  /* ---------- Language dropdowns ---------- */
+  function buildDropdown(container, items, current, onSelect, { allowAuto = false } = {}) {
+    container.innerHTML = '';
+    if (allowAuto) {
+      const opt = document.createElement('div');
+      opt.className = 'option auto-opt' + (current === 'auto' ? ' selected' : '');
+      opt.dataset.code = 'auto';
+      opt.innerHTML = `<span>Detect language</span>`;
+      opt.addEventListener('click', () => { closeDropdowns(); onSelect('auto'); });
+      container.appendChild(opt);
+    }
+    for (const item of items) {
+      const opt = document.createElement('div');
+      opt.className = 'option' + (item.code === current ? ' selected' : '');
+      opt.dataset.code = item.code;
+      opt.innerHTML = `<span>${escapeHtml(item.name)}</span><span class="opt-code">${escapeHtml(item.code)}</span>`;
+      opt.addEventListener('click', () => { closeDropdowns(); onSelect(item.code); });
+      container.appendChild(opt);
+    }
+  }
+
+  function closeDropdowns() {
+    sourceDropdown.hidden = true;
+    targetDropdown.hidden = true;
+    sourceBtn.setAttribute('aria-expanded', 'false');
+    targetBtn.setAttribute('aria-expanded', 'false');
+  }
+
+  function toggleDropdown(btn, dropdown) {
+    const isOpen = !dropdown.hidden;
+    closeDropdowns();
+    if (!isOpen) {
+      dropdown.hidden = false;
+      btn.setAttribute('aria-expanded', 'true');
+    }
+  }
+
+  function targetLanguages() {
+    const effCode = state.sourceLang === 'auto' ? (state.detectedLanguage || 'en') : state.sourceLang;
+    const src = state.languages.find(l => l.code === effCode);
+    if (src && Array.isArray(src.targets) && src.targets.length) {
+      const filtered = state.languages.filter(l => src.targets.includes(l.code) && l.code !== effCode);
+      if (filtered.length) return filtered;
+    }
+    return state.languages.filter(l => l.code !== effCode);
+  }
+
+  function renderLabels() {
+    if (state.sourceLang === 'auto') {
+      sourceLabel.textContent = state.detectedLanguage
+        ? `${langName(state.detectedLanguage)} (detected)`
+        : 'Detect language';
+    } else {
+      sourceLabel.textContent = langName(state.sourceLang);
+    }
+    targetLabel.textContent = langName(state.targetLang);
+  }
+
+  function refreshDropdowns() {
+    const sourceItems = state.languages;
+    buildDropdown(sourceDropdown, sourceItems, state.sourceLang, code => {
+      state.sourceLang = code;
+      refreshDropdowns();
+      renderLabels();
+      triggerTranslation();
+    }, { allowAuto: true });
+
+    const targetItems = targetLanguages();
+    buildDropdown(targetDropdown, targetItems, state.targetLang, code => {
+      state.targetLang = code;
+      refreshDropdowns();
+      renderLabels();
+      triggerTranslation();
+    });
+  }
+
+  /* ---------- Rendering ---------- */
+  function renderTarget() {
+    targetText.innerHTML = '';
+    tokens = state.targetText.split(/(\s+)/);
+    if (!state.targetText) {
+      const ph = document.createElement('span');
+      ph.className = 'placeholder';
+      ph.textContent = 'Übersetzung erscheint hier';
+      targetText.appendChild(ph);
+      return;
+    }
+    tokens.forEach((tok, i) => {
+      if (/^\s+$/.test(tok)) {
+        targetText.appendChild(document.createTextNode(tok));
+        return;
+      }
+      const clean = tok.replace(/^[^\p{L}\p{N}]+|[^\p{L}\p{N}]+$/gu, '');
+      if (!clean) {
+        targetText.appendChild(document.createTextNode(tok));
+        return;
+      }
+      const span = document.createElement('span');
+      span.className = 'word';
+      span.textContent = tok;
+      span.dataset.index = String(i);
+      span.dataset.word = clean;
+      span.addEventListener('click', e => {
+        e.stopPropagation();
+        openPopup(clean, span, i);
+      });
+      targetText.appendChild(span);
+    });
+  }
+
+  function setTargetLoading() {
+    tokens = [];
+    targetText.innerHTML = '';
+    const s = document.createElement('span');
+    s.className = 'loading';
+    s.textContent = 'Wird übersetzt …';
+    targetText.appendChild(s);
+  }
+
+  function setTargetError(msg) {
+    tokens = [];
+    targetText.innerHTML = '';
+    const s = document.createElement('span');
+    s.className = 'error-msg';
+    s.textContent = msg;
+    targetText.appendChild(s);
+  }
+
+  /* ---------- History ---------- */
+  function pushHistory() {
+    const snap = {
+      sourceText: state.sourceText,
+      targetText: state.targetText,
+      sourceLang: state.sourceLang,
+      targetLang: state.targetLang,
+      detectedLanguage: state.detectedLanguage,
+    };
+    // remove redo branch
+    state.history = state.history.slice(0, state.historyIndex + 1);
+    // avoid duplicate consecutive snapshots
+    const last = state.history[state.history.length - 1];
+    if (last && last.sourceText === snap.sourceText && last.targetText === snap.targetText
+        && last.sourceLang === snap.sourceLang && last.targetLang === snap.targetLang) {
+      return;
+    }
+    state.history.push(snap);
+    if (state.history.length > 50) state.history.shift();
+    state.historyIndex = state.history.length - 1;
+    updateHistoryButtons();
+  }
+
+  function restoreSnapshot(snap) {
+    state.sourceText = snap.sourceText;
+    state.targetText = snap.targetText;
+    state.sourceLang = snap.sourceLang;
+    state.targetLang = snap.targetLang;
+    state.detectedLanguage = snap.detectedLanguage;
+    sourceText.value = snap.sourceText;
+    closePopup();
+    renderLabels();
+    refreshDropdowns();
+    renderTarget();
+    updateFeedbackButtons();
+  }
+
+  function updateHistoryButtons() {
+    undoBtn.disabled = state.historyIndex <= 0;
+    redoBtn.disabled = state.historyIndex >= state.history.length - 1;
+  }
+
+  /* ---------- Translation ---------- */
+  function triggerTranslation() {
+    clearTimeout(debounceTimer);
+    const text = sourceText.value.trim();
+    if (!text) {
+      // reset state
+      state.sourceText = '';
+      state.targetText = '';
+      state.detectedLanguage = null;
+      clearBtn.hidden = true;
+      closePopup();
+      setTargetError(''); // empty target
+      targetText.innerHTML = '';
+      const ph = document.createElement('span');
+      ph.className = 'placeholder';
+      ph.textContent = 'Übersetzung erscheint hier';
+      targetText.appendChild(ph);
+      renderLabels();
+      return;
+    }
+    clearBtn.hidden = false;
+    debounceTimer = setTimeout(() => doTranslate(text), DEBOUNCE_MS);
+  }
+
+  async function doTranslate(text) {
+    const requestId = ++translateRequestId;
+    setTargetLoading();
+    try {
+      const res = await fetch('api/translate.php', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ text, source: state.sourceLang, target: state.targetLang }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (requestId !== translateRequestId) return; // stale
+      if (!res.ok || data.error) {
+        const detail = data.error || 'unbekannt';
+        setTargetError(`Übersetzung nicht möglich (${detail})`);
+        state.targetText = '';
+        updateFeedbackButtons();
+        return;
+      }
+      state.sourceText = text;
+      state.targetText = data.translatedText || '';
+      if (data.detectedLanguage) state.detectedLanguage = data.detectedLanguage;
+      renderLabels();
+      refreshDropdowns();
+      renderTarget();
+      pushHistory();
+      updateFeedbackButtons();
+    } catch (err) {
+      if (requestId !== translateRequestId) return;
+      setTargetError('Verbindungsfehler – LibreTranslate nicht erreichbar.');
+      updateFeedbackButtons();
+    }
+  }
+
+  /* ---------- Popup ---------- */
+  function openPopup(cleanWord, span, index) {
+    state.currentWord = { word: cleanWord, index, raw: span ? span.textContent : cleanWord };
+    document.querySelectorAll('.target-text .word.selected').forEach(el => el.classList.remove('selected'));
+    span.classList.add('selected');
+    popup.hidden = false;
+    popup.classList.remove('hidden');
+    setPopupTab(state.currentPopupTab);
+    positionPopup(span);
+    fetchSynonyms(cleanWord);
+  }
+
+  function positionPopup(span) {
+    const rect = span.getBoundingClientRect();
+    const pw = 320;
+    const margin = 12;
+    let left = rect.left;
+    left = Math.max(margin, Math.min(left, window.innerWidth - pw - margin));
+    let top = rect.bottom + 8;
+    // if not enough room below, place above
+    const popupHeight = 320;
+    if (top + popupHeight > window.innerHeight - margin) {
+      top = Math.max(margin, rect.top - popupHeight - 8);
+    }
+    popup.style.left = `${left}px`;
+    popup.style.top = `${top}px`;
+  }
+
+  function closePopup() {
+    popup.hidden = true;
+    document.querySelectorAll('.target-text .word.selected').forEach(el => el.classList.remove('selected'));
+    state.currentWord = null;
+  }
+
+  function setPopupTab(tab) {
+    state.currentPopupTab = tab;
+    popupTabs.forEach(t => t.classList.toggle('active', t.dataset.popupTab === tab));
+    alternativesPanel.classList.toggle('hidden', tab !== 'alternatives');
+    dictionaryPanel.classList.toggle('hidden', tab !== 'dictionary');
+  }
+
+  function fetchSynonyms(word) {
+    const requestId = ++synonymRequestId;
+    const lang = state.targetLang;
+    const key = `${word.toLowerCase()}::${lang}`;
+    const cached = state.synonymCache.get(key);
+
+    alternativesList.innerHTML = '';
+    alternativesStatus.textContent = '';
+    alternativesStatus.className = 'popup-status';
+
+    dictionaryWord.textContent = word;
+    dictionaryDefinition.textContent = '';
+    dictionaryStatus.textContent = '';
+    dictionaryStatus.className = 'popup-status';
+
+    if (cached) {
+      renderSynonyms(cached);
+      return;
+    }
+
+    // any render after the popup moved on to a different word is ignored
+    const isStale = () => requestId !== synonymRequestId;
+
+    alternativesStatus.textContent = 'Synonyme werden geladen …';
+    dictionaryStatus.textContent = 'Definition wird geladen …';
+
+    fetch('api/synonyms.php', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ word, lang }),
+    })
+      .then(r => r.json().then(d => ({ ok: r.ok, data: d })))
+      .then(({ ok, data }) => {
+        if (isStale()) return;
+        if (state.currentWord && state.currentWord.word.toLowerCase() !== word.toLowerCase()) return; // stale
+        if (!ok || data.error) {
+          const msg = data.error || 'Nicht verfügbar';
+          alternativesStatus.textContent = `Fehler: ${msg}`;
+          alternativesStatus.className = 'popup-status error';
+          dictionaryStatus.textContent = `Fehler: ${msg}`;
+          dictionaryStatus.className = 'popup-status error';
+          return;
+        }
+        const entry = {
+          alternatives: Array.isArray(data.alternatives) ? data.alternatives : [],
+          dictionary: typeof data.dictionary === 'string' ? data.dictionary : '',
+        };
+        state.synonymCache.set(key, entry);
+        renderSynonyms(entry);
+      })
+      .catch(() => {
+        if (isStale()) return;
+        alternativesStatus.textContent = 'Verbindungsfehler';
+        alternativesStatus.className = 'popup-status error';
+        dictionaryStatus.textContent = 'Verbindungsfehler';
+        dictionaryStatus.className = 'popup-status error';
+      });
+  }
+
+  function renderSynonyms(entry) {
+    alternativesList.innerHTML = '';
+    alternativesStatus.textContent = '';
+    if (!entry.alternatives.length) {
+      alternativesStatus.textContent = 'Keine Synonyme gefunden';
+      alternativesStatus.className = 'popup-status';
+    } else {
+      for (const alt of entry.alternatives) {
+        const li = document.createElement('li');
+        const word = document.createElement('span');
+        word.textContent = alt;
+        const ell = document.createElement('span');
+        ell.className = 'ellipsis';
+        ell.textContent = '…';
+        li.appendChild(word);
+        li.appendChild(ell);
+        li.title = `Ersetzen durch „${alt}“`;
+        li.addEventListener('click', e => {
+          e.stopPropagation(); // verhindern, dass der Klick bis zum Dokument weiterläuft
+          replaceWord(alt);
+        });
+        alternativesList.appendChild(li);
+      }
+    }
+    dictionaryWord.textContent = state.currentWord ? state.currentWord.word : '';
+    dictionaryStatus.textContent = '';
+    if (entry.dictionary) {
+      dictionaryDefinition.textContent = entry.dictionary;
+    } else {
+      dictionaryStatus.textContent = 'Keine Definition gefunden';
+      dictionaryStatus.className = 'popup-status';
+    }
+  }
+
+  function replaceWord(newWord) {
+    if (!state.currentWord) return;
+    const idx = state.currentWord.index;
+    if (idx < 0 || idx >= tokens.length) return;
+    const tok = tokens[idx];
+    const prefix = tok.match(/^[^\p{L}\p{N}]*/u)[0];
+    const suffix = tok.match(/[^\p{L}\p{N}]*$/u)[0];
+    tokens[idx] = prefix + newWord + suffix;
+    state.targetText = tokens.join('');
+    renderTarget();
+    // re-select the replaced word
+    const span = targetText.querySelector(`.word[data-index="${idx}"]`);
+    if (span) {
+      span.classList.add('selected');
+      state.currentWord = { word: newWord, index: idx, raw: span.textContent };
+      // refresh popup word display + fetch fresh alternatives for the new word
+      fetchSynonyms(newWord);
+      positionPopup(span);
+    }
+    pushHistory();
+    updateFeedbackButtons();
+  }
+
+  /* ---------- Feedback / copy / share ---------- */
+  function updateFeedbackButtons() {
+    const key = feedbackKey(state.targetText);
+    const fb = state.feedback[key];
+    thumbsUp.classList.toggle('active', fb === 'up');
+    thumbsDown.classList.toggle('active', fb === 'down');
+  }
+
+  function setFeedback(value) {
+    if (!state.targetText) return;
+    const key = feedbackKey(state.targetText);
+    if (state.feedback[key] === value) {
+      delete state.feedback[key];
+    } else {
+      state.feedback[key] = value;
+    }
+    saveFeedback();
+    updateFeedbackButtons();
+  }
+
+  function copyTranslation() {
+    if (!state.targetText) return;
+    navigator.clipboard.writeText(state.targetText).then(() => {
+      showToast('Kopiert!');
+    }).catch(() => {
+      showToast('Kopieren fehlgeschlagen');
+    });
+  }
+
+  function shareTranslation() {
+    if (!state.targetText) return;
+    const text = `„${state.targetText}“`;
+    if (navigator.share) {
+      navigator.share({ text, title: 'Übersetzung' }).catch(() => {});
+    } else {
+      navigator.clipboard.writeText(text).then(() => showToast('Text kopiert – zum Teilen bereit')).catch(() => {});
+    }
+  }
+
+  let toastTimer = null;
+  function showToast(msg) {
+    let toast = document.querySelector('.toast');
+    if (!toast) {
+      toast = document.createElement('div');
+      toast.className = 'toast';
+      document.body.appendChild(toast);
+    }
+    toast.textContent = msg;
+    toast.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => toast.classList.remove('show'), 1800);
+  }
+
+  /* ---------- Events ---------- */
+  sourceText.addEventListener('input', () => {
+    state.sourceText = sourceText.value;
+    triggerTranslation();
+  });
+
+  clearBtn.addEventListener('click', () => {
+    sourceText.value = '';
+    state.sourceText = '';
+    triggerTranslation();
+    sourceText.focus();
+  });
+
+  swapBtn.addEventListener('click', () => {
+    const oldSource = state.sourceLang === 'auto'
+      ? (state.detectedLanguage || 'de')
+      : state.sourceLang;
+    const oldTarget = state.targetLang;
+
+    // Inhalte tauschen: rechtes Feld (Übersetzung) -> linkes Feld (Quelle),
+    // linkes Feld (Quelle) -> rechtes Feld (Ziel)
+    const oldSourceText = sourceText.value;
+    const oldTargetText = state.targetText;
+
+    state.sourceLang = oldTarget;
+    state.targetLang = oldSource;
+    state.detectedLanguage = null;
+    sourceText.value = oldTargetText;
+    state.sourceText = oldTargetText;
+    state.targetText = oldSourceText;
+
+    closePopup();
+    renderLabels();
+    refreshDropdowns();
+    renderTarget();
+    clearBtn.hidden = !sourceText.value.trim();
+    pushHistory();
+    updateFeedbackButtons();
+    sourceText.focus();
+  });
+
+  undoBtn.addEventListener('click', () => {
+    if (state.historyIndex <= 0) return;
+    state.historyIndex--;
+    restoreSnapshot(state.history[state.historyIndex]);
+    updateHistoryButtons();
+  });
+
+  redoBtn.addEventListener('click', () => {
+    if (state.historyIndex >= state.history.length - 1) return;
+    state.historyIndex++;
+    restoreSnapshot(state.history[state.historyIndex]);
+    updateHistoryButtons();
+  });
+
+  thumbsUp.addEventListener('click', () => setFeedback('up'));
+  thumbsDown.addEventListener('click', () => setFeedback('down'));
+  copyBtn.addEventListener('click', copyTranslation);
+  shareBtn.addEventListener('click', shareTranslation);
+
+  sourceBtn.addEventListener('click', e => { e.stopPropagation(); toggleDropdown(sourceBtn, sourceDropdown); });
+  targetBtn.addEventListener('click', e => { e.stopPropagation(); toggleDropdown(targetBtn, targetDropdown); });
+
+  document.addEventListener('click', () => {
+    closeDropdowns();
+  });
+  document.addEventListener('click', e => {
+    if (!popup.hidden && !popup.contains(e.target)) {
+      closePopup();
+    }
+  });
+  document.addEventListener('keydown', e => {
+    if (e.key === 'Escape') {
+      closeDropdowns();
+      closePopup();
+    }
+  });
+
+  popupClose.addEventListener('click', closePopup);
+  popupTabs.forEach(tab => {
+    tab.addEventListener('click', () => setPopupTab(tab.dataset.popupTab));
+  });
+
+  window.addEventListener('resize', () => {
+    if (popup.hidden) return;
+    if (!state.currentWord) { closePopup(); return; }
+    const span = targetText.querySelector(`.word[data-index="${state.currentWord.index}"]`);
+    if (span) { positionPopup(span); } else { closePopup(); }
+  });
+
+  /* ---------- Theme toggle ---------- */
+  const themeToggle = document.getElementById('themeToggle');
+  function currentTheme() {
+    return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+  }
+  function applyTheme(theme) {
+    if (theme === 'light') {
+      document.documentElement.setAttribute('data-theme', 'light');
+    } else {
+      document.documentElement.removeAttribute('data-theme');
+    }
+    try { localStorage.setItem('translator.theme', theme); } catch {}
+    if (themeToggle) {
+      themeToggle.title = theme === 'light' ? 'Zum Dunkeldesign wechseln' : 'Zum Helldesign wechseln';
+      themeToggle.setAttribute('aria-label', themeToggle.title);
+    }
+  }
+  if (themeToggle) {
+    applyTheme(currentTheme());
+    themeToggle.addEventListener('click', () => {
+      applyTheme(currentTheme() === 'light' ? 'dark' : 'light');
+    });
+  }
+
+  /* ---------- Bootstrap ---------- */
+  async function init() {
+    try {
+      const res = await fetch('api/languages.php');
+      const data = await res.json().catch(() => ({}));
+      if (res.ok && Array.isArray(data.languages)) {
+        state.languages = data.languages;
+      }
+    } catch {}
+    if (!state.languages.length) {
+      // Minimal fallback list
+      state.languages = [
+        { code: 'en', name: 'English', targets: ['de','en'] },
+        { code: 'de', name: 'German', targets: ['en','de'] },
+      ];
+    }
+    renderLabels();
+    refreshDropdowns();
+
+    // Start mit leeren Feldern
+    sourceText.value = '';
+    state.sourceText = '';
+    state.targetText = '';
+    renderTarget();
+    clearBtn.hidden = true;
+    updateHistoryButtons();
+  }
+
+  init();
+})();
