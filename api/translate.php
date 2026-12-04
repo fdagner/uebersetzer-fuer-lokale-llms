@@ -9,10 +9,11 @@ declare(strict_types=1);
 header('Content-Type: application/json; charset=utf-8');
 header('Cache-Control: no-store');
 
-$config = require __DIR__ . '/config.php';
-require_once __DIR__ . '/reasoning.php';
-$LM_BASE = $config['lm_base'];
-$MODEL = $config['model'];
+require_once __DIR__ . '/providers.php';
+$config = app_config();
+// PHP beendet Skripte sonst nach 30 s (max_execution_time) – auf Windows zählt
+// dabei auch die Wartezeit auf das Modell. Limit an unser Timeout anpassen.
+set_time_limit((int)($config['timeout_translate'] ?? 120) + 15);
 
 function fail(int $code, string $message): void
 {
@@ -51,6 +52,15 @@ if ($source !== 'auto' && !in_array($source, $validCodes, true)) {
     fail(400, 'Invalid source language');
 }
 
+$selection = selection_from_body($body);
+$provider = $selection['conf'];
+if ($provider === null) {
+    fail(500, 'No provider configured');
+}
+if ($selection['model'] === '') {
+    fail(400, 'No model selected');
+}
+
 $targetName = $nameByCode[$target];
 
 if ($source === 'auto') {
@@ -62,88 +72,32 @@ if ($source === 'auto') {
     $userPrompt = "Source language: $source ($sourceName)\nTarget language: $target ($targetName)\nText:\n$text";
 }
 
-$payload = [
-    'model' => $MODEL,
-    'messages' => [
-        ['role' => 'system', 'content' => $systemPrompt],
-        ['role' => 'user', 'content' => $userPrompt],
-    ],
-    'max_tokens' => 3000,
-    'temperature' => 0.2,
-    // Streamen: so kann der Callback Verbindungsabbrüche des Clients prüfen
-    // (connection_aborted) und die Generierung frühzeitig beenden.
-    'stream' => true,
+$messages = [
+    ['role' => 'system', 'content' => $systemPrompt],
+    ['role' => 'user', 'content' => $userPrompt],
 ];
 
-// Reasoning-Schalter: "off" => kleinste unterstützte Reasoning-Stufe
-// (voll „aus“ ist beim geladenen Modell nicht möglich).
+// Reasoning-Schalter: "off" => Reasoning so weit wie möglich abschalten
+// (LM Studio: kleinste Stufe, Ollama: think=false).
 $reasoning = isset($body['reasoning']) && is_string($body['reasoning']) ? strtolower($body['reasoning']) : 'on';
-if ($reasoning === 'off') {
-    $effort = resolveReasoningEffort($LM_BASE, $MODEL);
-    if ($effort !== null) {
-        $payload['reasoning_effort'] = $effort;
-    }
-}
+$result = chat_stream($provider, $selection['model'], $messages, [
+    'temperature' => 0.2,
+    'max_tokens' => 3000,
+    'reasoning' => $reasoning !== 'off',
+], (int)$config['timeout_translate']);
 
-// Streaming-Antwort: Chunks werden im Write-Callback gesammelt. Wenn der Client
-// die Verbindung verlässt (z. B. Abbrechen-Button im Frontend), wird der Transfer
-// abgebrochen (return 0) – LM Studio erkennt die Unterbrechung und stoppt die
-// Generierung.
-$content = '';
-$buffer = '';
-$aborted = false;
-
-$ch = curl_init($LM_BASE . '/chat/completions');
-curl_setopt_array($ch, [
-    CURLOPT_POST => true,
-    CURLOPT_HTTPHEADER => ['Content-Type: application/json'],
-    CURLOPT_POSTFIELDS => json_encode($payload),
-    CURLOPT_RETURNTRANSFER => false,
-    CURLOPT_TIMEOUT => $config['timeout_translate'],
-    CURLOPT_WRITEFUNCTION => function ($ch, $data) use (&$content, &$buffer, &$aborted) {
-        if (connection_aborted()) {
-            $aborted = true;
-            return 0; // Abbruch – LM Studio stoppt die Generierung
-        }
-        $buffer .= $data;
-        $lines = explode("\n", $buffer);
-        $buffer = array_pop($lines); // unvollständige Zeile für den nächsten Chunk vorbehalten
-        foreach ($lines as $line) {
-            $line = trim($line);
-            if ($line === '' || $line === 'data: [DONE]') {
-                continue;
-            }
-            if (strncmp($line, 'data: ', 6) === 0) {
-                $chunk = json_decode(substr($line, 6), true);
-                if (is_array($chunk)) {
-                    $delta = $chunk['choices'][0]['delta']['content'] ?? null;
-                    if (is_string($delta) && $delta !== '') {
-                        $content .= $delta;
-                        continue;
-                    }
-                    // Fallback: nicht gestreamte Antwort mit message.content
-                    $msgContent = $chunk['choices'][0]['message']['content'] ?? null;
-                    if (is_string($msgContent) && $msgContent !== '') {
-                        $content .= $msgContent;
-                    }
-                }
-            }
-        }
-        return strlen($data);
-    },
-]);
-$ok = curl_exec($ch);
-$errno = curl_errno($ch);
-$err = curl_error($ch);
-curl_close($ch);
-
-if ($aborted) {
+if ($result['aborted']) {
     // Client hat die Anfrage abgebrochen – nichts zu senden, leise beenden.
     exit;
 }
 
-if (!$ok || $errno || $content === '') {
-    fail(502, 'Language model unavailable' . ($err ? ": $err" : ''));
+$content = $result['content'];
+if ($result['error'] !== null || $content === '') {
+    $detail = $result['error'];
+    if ($detail === null && $result['raw'] !== '') {
+        $detail = extract_error($result['raw']);
+    }
+    fail(502, 'Language model unavailable (' . $provider['label'] . ')' . ($detail ? ': ' . $detail : ''));
 }
 
 // Robuster JSON-Parsing (direkt, dann äußere Klammern, dann zeilenweise).
