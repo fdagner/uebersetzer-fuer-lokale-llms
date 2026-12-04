@@ -66,6 +66,12 @@ return [
 - **`timeout_translate` / `timeout_synonyms`** — Zeitlimit pro Anfrage in Sekunden.
   Übersetzungen sind länger (Reasoning-Modelle); Synonyme können kürzer bleiben.
 
+  Die Standardwerte 120/90 s sind bewusst großzügig für Reasoning-Modelle, 
+  die vor der Antwort lange 'nachdenken' können.
+  Für Modelle **ohne Reasoning** (oder mit deaktiviertem Reasoning) sind sie
+  überdimensioniert — dort kann man sie deutlich kürzer setzen (z. B. 30–60 s),
+  damit Fehler (z. B. nicht erreichbare Adresse) schneller sichtbar werden.
+
 Danach einfach den Browser neu laden — die Datei wird bei jedem Request neu eingelesen.
 
 ### Wie der Aufruf im Code abläuft
