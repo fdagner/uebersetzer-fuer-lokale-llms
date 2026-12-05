@@ -13,13 +13,73 @@ require_once __DIR__ . '/providers.php';
 $config = app_config();
 // PHP beendet Skripte sonst nach 30 s (max_execution_time) – auf Windows zählt
 // dabei auch die Wartezeit auf das Modell. Limit an unser Timeout anpassen.
-set_time_limit((int)($config['timeout_translate'] ?? 120) + 15);
+// Zwei Versuche (JSON-Prompt + Klartext-Fallback) können jeweils bis zum
+// Timeout dauern.
+set_time_limit((int)($config['timeout_translate'] ?? 120) * 2 + 15);
 
 function fail(int $code, string $message): void
 {
     http_response_code($code);
     echo json_encode(['error' => $message]);
     exit;
+}
+
+/**
+ * Übersetzung und erkannte Sprache aus einer Modellantwort lesen.
+ *
+ * Unterstützt reines JSON, JSON innerhalb von Text/Code-Fences und reinen
+ * Text (manche Übersetzungsmodelle ignorieren die JSON-Anweisung).
+ *
+ * @return array{translation:string, detected:?string}
+ */
+function parse_translation_output(string $content): array
+{
+    $translation = '';
+    $detected = null;
+
+    $parsed = json_decode($content, true);
+    if (!is_array($parsed)) {
+        $start = strpos($content, '{');
+        $end = strrpos($content, '}');
+        if ($start !== false && $end !== false && $end > $start) {
+            $parsed = json_decode(substr($content, $start, $end - $start + 1), true);
+        }
+    }
+    if (is_array($parsed)) {
+        if (isset($parsed['translation']) && is_string($parsed['translation'])) {
+            $translation = trim($parsed['translation']);
+        }
+        if (isset($parsed['detected']) && is_string($parsed['detected'])) {
+            $detected = strtolower(trim($parsed['detected']));
+        }
+    }
+
+    // Fallback: aus dem Rohinhalt extrahieren.
+    if ($translation === '') {
+        if (preg_match('/"translation"\s*:\s*"((?:[^"\\\\]|\\\\.)*)"/', $content, $m)) {
+            $translation = trim(stripslashes($m[1]));
+        }
+        if (preg_match('/"detected"\s*:\s*"([a-z]{2,3})"/', $content, $m)) {
+            $detected = strtolower($m[1]);
+        }
+    }
+
+    // Manche Modelle antworten nur mit dem übersetzten Text.
+    if ($translation === '') {
+        $plain = trim($content);
+        $plain = preg_replace('/^```[a-zA-Z0-9_-]*\s*|\s*```$/', '', $plain) ?? $plain;
+        $plain = trim($plain, " \t\n\r\"'");
+        if ($plain !== '' && !preg_match('/^\s*[{\[]/', $plain)) {
+            $translation = $plain;
+        }
+    }
+
+    // Platzhalter aus dem Prompt (z. B. "<the translated text>") sind keine Übersetzung.
+    if ($translation !== '' && preg_match('/^<[^>]*(text|translation|target|source)[^>]*>$/i', $translation)) {
+        $translation = '';
+    }
+
+    return ['translation' => $translation, 'detected' => $detected];
 }
 
 $langs = require __DIR__ . '/lang.php';
@@ -100,52 +160,53 @@ if ($result['error'] !== null || $content === '') {
     fail(502, 'Language model unavailable (' . $provider['label'] . ')' . ($detail ? ': ' . $detail : ''));
 }
 
-// Robuster JSON-Parsing (direkt, dann äußere Klammern, dann zeilenweise).
-$parsed = json_decode($content, true);
-if (!is_array($parsed)) {
-    $start = strpos($content, '{');
-    $end = strrpos($content, '}');
-    if ($start !== false && $end !== false && $end > $start) {
-        $parsed = json_decode(substr($content, $start, $end - $start + 1), true);
-    }
-}
+$parsedOut = parse_translation_output($content);
+$translation = $parsedOut['translation'];
+$detected = $parsedOut['detected'];
 
-$detected = null;
-$translation = '';
-
-if (is_array($parsed)) {
-    if (isset($parsed['translation']) && is_string($parsed['translation'])) {
-        $translation = trim($parsed['translation']);
-    }
-    if (isset($parsed['detected']) && is_string($parsed['detected'])) {
-        $detected = strtolower(trim($parsed['detected']));
-    }
-}
-
-// Fallback: Zeilenweise aus dem Rohinhalt extrahieren.
+// Manche Modelle (z. B. TranslateGemma) kommen mit dem JSON-Prompt nicht
+// zurecht und liefern Platzhalter oder gar nichts. Dann einmal mit einem
+// reinen Übersetzungs-Prompt versuchen.
 if ($translation === '') {
-    if (preg_match('/"translation"\s*:\s*"((?:[^"\\\\]|\\\\.)*)"/', $content, $m)) {
-        $translation = trim(stripslashes($m[1]));
+    if ($source === 'auto') {
+        $retryPrompt = "Translate the following text to $targetName ($target). "
+            . "Output only the translation, without explanations or commentary.\n\n\n$text";
+    } else {
+        $retryPrompt = "You are a professional $sourceName ($source) to $targetName ($target) translator. "
+            . "Your goal is to accurately convey the meaning and nuances of the original $sourceName text "
+            . "while adhering to $targetName grammar, vocabulary, and cultural sensitivities.\n"
+            . "Produce only the $targetName translation, without any additional explanations or commentary. "
+            . "Please translate the following $sourceName text into $targetName:\n\n\n$text";
     }
-    if (preg_match('/"detected"\s*:\s*"([a-z]{2,3})"/', $content, $m)) {
-        $detected = strtolower($m[1]);
-    }
-}
 
-// Manche Übersetzungsmodelle (z. B. TranslateGemma) antworten je nach Eingabe
-// nur mit dem übersetzten Text statt mit JSON. Diesen dann direkt übernehmen,
-// sofern er nicht wie ein (kaputtes) JSON-Objekt aussieht.
-if ($translation === '') {
-    $plain = trim($content);
-    $plain = preg_replace('/^```[a-zA-Z0-9_-]*\s*|\s*```$/', '', $plain) ?? $plain;
-    $plain = trim($plain, " \t\n\r\"'");
-    if ($plain !== '' && !preg_match('/^\s*[{\[]/', $plain)) {
-        $translation = $plain;
-    }
-}
+    $retry = chat_stream($provider, $selection['model'], [
+        ['role' => 'user', 'content' => $retryPrompt],
+    ], [
+        'temperature' => 0.2,
+        'max_tokens' => 3000,
+        'reasoning' => $reasoning !== 'off',
+    ], (int)$config['timeout_translate']);
 
-if ($translation === '') {
-    fail(502, 'Translation failed – model returned unreadable output');
+    if ($retry['aborted']) {
+        // Client hat abgebrochen – nichts zu senden, leise beenden.
+        exit;
+    }
+
+    $retryOut = $retry['error'] === null && $retry['content'] !== ''
+        ? parse_translation_output($retry['content'])
+        : ['translation' => '', 'detected' => null];
+    $translation = $retryOut['translation'];
+    if ($detected === null && $retryOut['detected'] !== null) {
+        $detected = $retryOut['detected'];
+    }
+
+    if ($translation === '') {
+        $detail = $retry['error'];
+        if ($detail === null && $retry['raw'] !== '') {
+            $detail = extract_error($retry['raw']);
+        }
+        fail(502, 'Translation failed – model returned no usable output' . ($detail ? ': ' . $detail : ''));
+    }
 }
 
 // Erkennung nur akzeptieren, wenn sie plausibel ist.
