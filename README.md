@@ -87,7 +87,7 @@ unbekannte Werte werden gegen die Konfiguration geprüft.
 
 ## Konfiguration
 
-**Die Standardwerte stehen in `api/config.php`:**
+**Die einzige Stelle, die du anpassen musst, ist: `api/config.php`:**
 
 ```php
 return [
@@ -149,10 +149,10 @@ Konfiguration steht nur der Startwert.
 
 Die Pfade haben Defaults im Code (`provider_endpoints()` in `api/providers.php`):
 
-| Provider | `models` | `chat` | Laden/Entladen |
-|---|---|---|---|
+| Provider  | `models`                                    | `chat`                 | Laden/Entladen                          |
+| --------- | ------------------------------------------- | ---------------------- | --------------------------------------- |
 | LM Studio | `/api/v1/models`, Fallback `/api/v0/models` | `/v1/chat/completions` | `/api/v1/models/load` bzw. `.../unload` |
-| Ollama | `/api/tags` | `/api/chat` | `/api/generate` (`keep_alive`) |
+| Ollama    | `/api/tags`                                 | `/api/chat`            | `/api/generate` (`keep_alive`)          |
 
 Führt eine Server-Version neue Pfade ein (z. B. `/api/v2/models`), lässt sich das
 pro Provider in der Config überschreiben — ohne Code-Änderung:
