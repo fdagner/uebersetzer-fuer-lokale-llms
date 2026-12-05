@@ -12,6 +12,11 @@
  */
 declare(strict_types=1);
 
+// Warnungen dürfen die JSON-Antworten der Endpunkte nicht zerstören (sonst
+// kann das Frontend die Antwort nicht mehr parsen). Sie landen im PHP-Log.
+ini_set('display_errors', '0');
+ini_set('log_errors', '1');
+
 /**
  * Überschreibt $base rekursiv mit $override. Listen (z. B. Endpunkt-Pfade)
  * werden dabei komplett ersetzt statt elementweise verschmolzen – sonst

@@ -124,11 +124,23 @@ if (is_array($parsed)) {
 
 // Fallback: Zeilenweise aus dem Rohinhalt extrahieren.
 if ($translation === '') {
-    if (preg_match('/"translation"\s*:\s*"((?:[^"\\]|\\.)*)"/', $content, $m)) {
+    if (preg_match('/"translation"\s*:\s*"((?:[^"\\\\]|\\\\.)*)"/', $content, $m)) {
         $translation = trim(stripslashes($m[1]));
     }
     if (preg_match('/"detected"\s*:\s*"([a-z]{2,3})"/', $content, $m)) {
         $detected = strtolower($m[1]);
+    }
+}
+
+// Manche Übersetzungsmodelle (z. B. TranslateGemma) antworten je nach Eingabe
+// nur mit dem übersetzten Text statt mit JSON. Diesen dann direkt übernehmen,
+// sofern er nicht wie ein (kaputtes) JSON-Objekt aussieht.
+if ($translation === '') {
+    $plain = trim($content);
+    $plain = preg_replace('/^```[a-zA-Z0-9_-]*\s*|\s*```$/', '', $plain) ?? $plain;
+    $plain = trim($plain, " \t\n\r\"'");
+    if ($plain !== '' && !preg_match('/^\s*[{\[]/', $plain)) {
+        $translation = $plain;
     }
 }
 

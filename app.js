@@ -528,10 +528,14 @@
         }),
         signal: controller.signal,
       });
-      const data = await res.json().catch(() => ({}));
+      // Erst als Text lesen, damit auch Nicht-JSON-Fehler (z. B. PHP-Warnungen
+      // oder ein Proxy-Fehler) eine sinnvolle Meldung ergeben.
+      const raw = await res.text();
+      let data = {};
+      try { data = raw ? JSON.parse(raw) : {}; } catch {}
       if (requestId !== translateRequestId) return; // stale
-      if (!res.ok || data.error) {
-        const detail = data.error || 'unbekannt';
+      if (!res.ok || (data && data.error)) {
+        const detail = (data && data.error) || `HTTP ${res.status}`;
         setTargetError(`Übersetzung nicht möglich (${detail})`);
         state.targetText = '';
         updateFeedbackButtons();
@@ -539,7 +543,8 @@
       }
       state.sourceText = text;
       state.targetText = data.translatedText || '';
-      if (data.detectedLanguage) state.detectedLanguage = data.detectedLanguage;
+      // Keine Erkennung in dieser Antwort => alten Wert nicht stehen lassen.
+      state.detectedLanguage = data.detectedLanguage || null;
       renderLabels();
       refreshDropdowns();
       renderTarget();
@@ -644,12 +649,17 @@
       }),
       signal: controller.signal,
     })
-      .then(r => r.json().then(d => ({ ok: r.ok, data: d })))
-      .then(({ ok, data }) => {
+      .then(async r => {
+        const raw = await r.text();
+        let d = {};
+        try { d = raw ? JSON.parse(raw) : {}; } catch {}
+        return { ok: r.ok, status: r.status, data: d };
+      })
+      .then(({ ok, status, data }) => {
         if (isStale()) return;
         if (state.currentWord && state.currentWord.word.toLowerCase() !== word.toLowerCase()) return; // stale
-        if (!ok || data.error) {
-          const msg = data.error || 'Nicht verfügbar';
+        if (!ok || (data && data.error)) {
+          const msg = (data && data.error) || `HTTP ${status}`;
           alternativesStatus.textContent = `Fehler: ${msg}`;
           alternativesStatus.className = 'popup-status error';
           dictionaryStatus.textContent = `Fehler: ${msg}`;
@@ -657,8 +667,8 @@
           return;
         }
         const entry = {
-          alternatives: Array.isArray(data.alternatives) ? data.alternatives : [],
-          dictionary: typeof data.dictionary === 'string' ? data.dictionary : '',
+          alternatives: data && Array.isArray(data.alternatives) ? data.alternatives : [],
+          dictionary: data && typeof data.dictionary === 'string' ? data.dictionary : '',
         };
         state.synonymCache.set(key, entry);
         renderSynonyms(entry);
