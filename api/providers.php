@@ -12,6 +12,26 @@
  */
 declare(strict_types=1);
 
+/**
+ * Überschreibt $base rekursiv mit $override. Listen (z. B. Endpunkt-Pfade)
+ * werden dabei komplett ersetzt statt elementweise verschmolzen – sonst
+ * blieben bei einer lokalen Überschreibung alte Einträge übrig.
+ */
+function merge_config(array $base, array $override): array
+{
+    foreach ($override as $key => $value) {
+        if (
+            is_array($value) && !array_is_list($value)
+            && isset($base[$key]) && is_array($base[$key])
+        ) {
+            $base[$key] = merge_config($base[$key], $value);
+        } else {
+            $base[$key] = $value;
+        }
+    }
+    return $base;
+}
+
 function app_config(): array
 {
     static $cfg = null;
@@ -27,13 +47,15 @@ function app_config(): array
     if (is_file($local)) {
         $override = require $local;
         if (is_array($override)) {
-            $cfg = array_replace_recursive($cfg, $override);
+            $cfg = merge_config($cfg, $override);
         }
     }
     return $cfg;
 }
 
-/** @return array<string, array{id:string,label:string,kind:string,base:string,default_model:string}> */
+/**
+ * @return array<string, array{id:string,label:string,kind:string,base:string,default_model:string,endpoints:array<string,mixed>}>
+ */
 function providers(): array
 {
     $cfg = app_config();
@@ -54,6 +76,8 @@ function providers(): array
             'kind' => (string)($p['kind'] ?? 'lmstudio'),
             'base' => $base,
             'default_model' => (string)($p['default_model'] ?? ''),
+            // Rohwerte; werden von provider_endpoints() aufgelöst.
+            'endpoints' => is_array($p['endpoints'] ?? null) ? $p['endpoints'] : [],
         ];
     }
     return $list;
@@ -63,6 +87,67 @@ function provider_by_id(string $id): ?array
 {
     $all = providers();
     return $all[$id] ?? null;
+}
+
+/**
+ * API-Pfade eines Providers, inklusive Fallback-Reihenfolge.
+ *
+ * Die Defaults hängen von "kind" ab. Über 'endpoints' in der Config lassen
+ * sie sich pro Provider überschreiben (einzelner Pfad als String oder eine
+ * Liste von Pfaden). Das ist die Stelle, an der ein API-Versionswechsel
+ * (z. B. LM Studio v2) ohne Code-Änderung abgefangen werden kann.
+ *
+ * @return array<string, string[]>
+ */
+function provider_endpoints(array $provider): array
+{
+    $isOllama = ($provider['kind'] ?? 'lmstudio') === 'ollama';
+
+    $defaults = $isOllama
+        ? [
+            'models' => ['/api/tags'],
+            'running' => ['/api/ps'],
+            'chat' => ['/api/chat'],
+            'generate' => ['/api/generate'],
+        ]
+        : [
+            // v1 ist aktuell; v0 bleibt als Fallback für ältere Versionen.
+            'models' => ['/api/v1/models', '/api/v0/models'],
+            'chat' => ['/v1/chat/completions'],
+            'load' => ['/api/v1/models/load'],
+            'unload' => ['/api/v1/models/unload'],
+        ];
+
+    $custom = $provider['endpoints'] ?? null;
+    if (!is_array($custom)) {
+        return $defaults;
+    }
+
+    foreach ($custom as $name => $value) {
+        // Nur bekannte Pfade überschreiben – Tippfehler bleiben wirkungslos.
+        if (!is_string($name) || !array_key_exists($name, $defaults)) {
+            continue;
+        }
+        $paths = is_string($value) ? [$value] : (is_array($value) ? $value : []);
+        $clean = [];
+        foreach ($paths as $path) {
+            if (is_string($path) && $path !== '') {
+                $clean[] = str_starts_with($path, '/') ? $path : '/' . $path;
+            }
+        }
+        if ($clean !== []) {
+            $defaults[$name] = $clean;
+        }
+    }
+
+    return $defaults;
+}
+
+/** Erster (bzw. einziger) Pfad eines Endpunkts als vollständige URL. */
+function endpoint_url(array $provider, string $name): string
+{
+    $paths = provider_endpoints($provider);
+    return $provider['base'] . ($paths[$name][0] ?? '');
 }
 
 /** @return array{provider:string, model:string} */
@@ -157,6 +242,26 @@ function http_get_json(string $url, int $timeout): array
     return ['ok' => true, 'status' => $status, 'data' => $data, 'error' => null];
 }
 
+/**
+ * Probiert GET-Pfade der Reihe nach (Fallback, z. B. API-Versionen) und
+ * liefert die erste erfolgreiche Antwort. Ist der Server nicht erreichbar,
+ * wird nicht weiter probiert.
+ *
+ * @param string[] $paths
+ * @return array{ok:bool,status:int,data:mixed,error:?string}
+ */
+function http_get_first(string $base, array $paths, int $timeout): array
+{
+    $last = ['ok' => false, 'status' => 0, 'data' => null, 'error' => 'no endpoint configured'];
+    foreach ($paths as $path) {
+        $last = http_get_json($base . $path, $timeout);
+        if ($last['ok'] || $last['status'] === 0) {
+            return $last;
+        }
+    }
+    return $last;
+}
+
 /** @return array{ok:bool,status:int,data:mixed,error:?string} */
 function http_post_json(string $url, array $payload, int $timeout): array
 {
@@ -191,14 +296,16 @@ function http_post_json(string $url, array $payload, int $timeout): array
  */
 function list_models(array $provider, int $timeout): array
 {
+    $endpoints = provider_endpoints($provider);
+
     if ($provider['kind'] === 'ollama') {
-        $tags = http_get_json($provider['base'] . '/api/tags', $timeout);
+        $tags = http_get_first($provider['base'], $endpoints['models'], $timeout);
         if (!$tags['ok']) {
             return ['models' => [], 'error' => $tags['error']];
         }
 
         $loaded = [];
-        $ps = http_get_json($provider['base'] . '/api/ps', $timeout);
+        $ps = http_get_first($provider['base'], $endpoints['running'], $timeout);
         if ($ps['ok'] && isset($ps['data']['models']) && is_array($ps['data']['models'])) {
             foreach ($ps['data']['models'] as $m) {
                 if (isset($m['name']) && is_string($m['name'])) {
@@ -227,46 +334,34 @@ function list_models(array $provider, int $timeout): array
         return ['models' => $models, 'error' => null];
     }
 
-    // LM Studio: v1-API (0.4+), sonst v0-Fallback für ältere Versionen.
-    $res = http_get_json($provider['base'] . '/api/v1/models', $timeout);
-    if ($res['ok']) {
-        $models = [];
-        foreach (($res['data']['models'] ?? []) as $m) {
-            if (!is_array($m)) {
-                continue;
-            }
-            $id = (string)($m['key'] ?? $m['id'] ?? '');
-            if ($id === '') {
-                continue;
-            }
-            $models[] = [
-                'id' => $id,
-                'label' => (string)($m['display_name'] ?? $id),
-                'type' => (($m['type'] ?? 'llm') === 'llm') ? 'llm' : 'other',
-                'loaded' => !empty($m['loaded_instances']),
-                'size' => isset($m['size_bytes']) ? (int)$m['size_bytes'] : null,
-                'params' => isset($m['params_string']) ? (string)$m['params_string'] : null,
-            ];
-        }
-        return ['models' => $models, 'error' => null];
-    }
-
-    $res = http_get_json($provider['base'] . '/api/v0/models', $timeout);
+    // LM Studio: native Modell-API. Standard ist v1 (0.4+) mit v0-Fallback;
+    // die Pfade kommen aus der Config und supporten so einen Versionswechsel.
+    $res = http_get_first($provider['base'], $endpoints['models'], $timeout);
     if (!$res['ok']) {
         return ['models' => [], 'error' => $res['error']];
     }
+
     $models = [];
-    foreach (($res['data']['data'] ?? []) as $m) {
-        if (!is_array($m) || !isset($m['id'])) {
+    // v1 liefert "models", v0 "data" – beide Formen werden unterstützt.
+    $rawModels = $res['data']['models'] ?? $res['data']['data'] ?? [];
+    foreach ($rawModels as $m) {
+        if (!is_array($m)) {
             continue;
         }
+        $id = (string)($m['key'] ?? $m['id'] ?? '');
+        if ($id === '') {
+            continue;
+        }
+        $loaded = array_key_exists('loaded_instances', $m)
+            ? !empty($m['loaded_instances'])
+            : (($m['state'] ?? '') === 'loaded');
         $models[] = [
-            'id' => (string)$m['id'],
-            'label' => (string)$m['id'],
+            'id' => $id,
+            'label' => (string)($m['display_name'] ?? $id),
             'type' => (($m['type'] ?? 'llm') === 'llm') ? 'llm' : 'other',
-            'loaded' => (($m['state'] ?? '') === 'loaded'),
-            'size' => null,
-            'params' => null,
+            'loaded' => $loaded,
+            'size' => isset($m['size_bytes']) ? (int)$m['size_bytes'] : null,
+            'params' => isset($m['params_string']) ? (string)$m['params_string'] : null,
         ];
     }
     return ['models' => $models, 'error' => null];
@@ -277,6 +372,7 @@ function list_models(array $provider, int $timeout): array
  *
  * Für LM Studio wird /v1/chat/completions (SSE) benutzt, für Ollama die native
  * /api/chat (NDJSON) – nur dort lässt sich Reasoning sauber per "think" schalten.
+ * Die Pfade sind über die Provider-Config änderbar (provider_endpoints()).
  * Bricht der Client ab (Abbrechen-Button), wird die Verbindung zum Modell
  * geschlossen, damit die Generierung stoppt.
  *
@@ -289,6 +385,7 @@ function chat_stream(array $provider, string $model, array $messages, array $opt
     $temperature = isset($opts['temperature']) ? (float)$opts['temperature'] : 0.2;
     $maxTokens = isset($opts['max_tokens']) ? (int)$opts['max_tokens'] : 3000;
     $kind = $provider['kind'];
+    $endpoints = provider_endpoints($provider);
 
     if ($kind === 'ollama') {
         $payload = [
@@ -303,7 +400,7 @@ function chat_stream(array $provider, string $model, array $messages, array $opt
         if (!$reasoning) {
             $payload['think'] = false;
         }
-        $url = $provider['base'] . '/api/chat';
+        $url = endpoint_url($provider, 'chat');
     } else {
         $payload = [
             'model' => $model,
@@ -314,12 +411,12 @@ function chat_stream(array $provider, string $model, array $messages, array $opt
         ];
         if (!$reasoning) {
             require_once __DIR__ . '/reasoning.php';
-            $effort = resolveReasoningEffort($provider['base'] . '/v1', $model);
+            $effort = resolveReasoningEffort($provider['base'], $endpoints['models'], $model);
             if ($effort !== null) {
                 $payload['reasoning_effort'] = $effort;
             }
         }
-        $url = $provider['base'] . '/v1/chat/completions';
+        $url = endpoint_url($provider, 'chat');
     }
 
     $content = '';
@@ -403,13 +500,13 @@ function chat_stream(array $provider, string $model, array $messages, array $opt
 function load_model(array $provider, string $model, int $timeout): array
 {
     if ($provider['kind'] === 'ollama') {
-        return http_post_json($provider['base'] . '/api/generate', [
+        return http_post_json(endpoint_url($provider, 'generate'), [
             'model' => $model,
             'keep_alive' => '10m',
             'stream' => false,
         ], $timeout);
     }
-    return http_post_json($provider['base'] . '/api/v1/models/load', [
+    return http_post_json(endpoint_url($provider, 'load'), [
         'model' => $model,
     ], $timeout);
 }
@@ -418,13 +515,13 @@ function load_model(array $provider, string $model, int $timeout): array
 function unload_model(array $provider, string $model, int $timeout): array
 {
     if ($provider['kind'] === 'ollama') {
-        return http_post_json($provider['base'] . '/api/generate', [
+        return http_post_json(endpoint_url($provider, 'generate'), [
             'model' => $model,
             'keep_alive' => 0,
             'stream' => false,
         ], $timeout);
     }
-    return http_post_json($provider['base'] . '/api/v1/models/unload', [
+    return http_post_json(endpoint_url($provider, 'unload'), [
         'instance_id' => $model,
     ], $timeout);
 }

@@ -19,6 +19,12 @@
  *   'lmstudio' – native REST-API (Modellliste + Laden/Entladen) und
  *                OpenAI-kompatibles /v1/chat/completions
  *   'ollama'   – native Ollama-API (/api/tags, /api/ps, /api/chat)
+ *
+ * Die API-Pfade haben Defaults (siehe provider_endpoints() in providers.php).
+ * Ändert eine Server-Version ihre Pfade, lassen sie sich pro Provider unter
+ * 'endpoints' überschreiben – ohne Code-Änderung:
+ *   'endpoints' => ['models' => '/api/v2/models', 'chat' => '/v1/chat/completions']
+ * Für GET-Pfade ist auch eine Liste (Fallback-Reihenfolge) erlaubt.
  */
 return [
     'providers' => [
@@ -30,12 +36,26 @@ return [
             'base' => 'http://127.0.0.1:1234/v1',
             // Wird nur benutzt, wenn im Frontend noch nichts gewählt wurde.
             'default_model' => '',
+            // Optional: abweichende API-Pfade, z. B. nach einem Versionswechsel.
+            // 'endpoints' => [
+            //     'models' => '/api/v2/models',
+            //     'chat'   => '/v1/chat/completions',
+            //     'load'   => '/api/v2/models/load',
+            //     'unload' => '/api/v2/models/unload',
+            // ],
         ],
         'ollama' => [
             'label' => 'Ollama',
             'kind' => 'ollama',
             'base' => 'http://127.0.0.1:11434',
             'default_model' => '',
+            // Optional: abweichende API-Pfade.
+            // 'endpoints' => [
+            //     'models'   => '/api/tags',
+            //     'running'  => '/api/ps',
+            //     'chat'     => '/api/chat',
+            //     'generate' => '/api/generate',
+            // ],
         ],
     ],
 

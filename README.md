@@ -141,8 +141,44 @@ Konfiguration steht nur der Startwert.
   - `http://127.0.0.1:11434` — Ollama
 - **`kind`** — `lmstudio` oder `ollama` (steuert API-Pfade und Reasoning-Verhalten).
 - **`default_model`** — Startwert, falls im Frontend noch nichts gewählt wurde.
+- **`endpoints`** — optional, überschreibt einzelne API-Pfade (siehe unten).
 - **Timeouts** — `timeout_translate`/`timeout_synonyms` pro Anfrage,
   `timeout_models` für die Modellliste, `timeout_load` fürs Laden großer Modelle.
+
+### API-Pfade und Versionswechsel
+
+Die Pfade haben Defaults im Code (`provider_endpoints()` in `api/providers.php`):
+
+| Provider | `models` | `chat` | Laden/Entladen |
+|---|---|---|---|
+| LM Studio | `/api/v1/models`, Fallback `/api/v0/models` | `/v1/chat/completions` | `/api/v1/models/load` bzw. `.../unload` |
+| Ollama | `/api/tags` | `/api/chat` | `/api/generate` (`keep_alive`) |
+
+Führt eine Server-Version neue Pfade ein (z. B. `/api/v2/models`), lässt sich das
+pro Provider in der Config überschreiben — ohne Code-Änderung:
+
+```php
+'lmstudio' => [
+    'base' => 'http://127.0.0.1:1234',
+    'endpoints' => [
+        'models' => '/api/v2/models',
+        'chat'   => '/v1/chat/completions',
+        'load'   => '/api/v2/models/load',
+        'unload' => '/api/v2/models/unload',
+    ],
+],
+```
+
+Bei GET-Pfaden (`models`, `running`) ist auch eine Liste erlaubt; sie wird der
+Reihe nach probiert:
+
+```php
+'endpoints' => ['models' => ['/api/v2/models', '/api/v1/models']],
+```
+
+Ein einzelner String ersetzt die komplette Liste. Listen in
+`api/config.local.php` werden dabei vollständig ersetzt, nicht elementweise
+verschmolzen.
 
 ## Anforderungen
 

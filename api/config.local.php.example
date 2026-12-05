@@ -7,6 +7,12 @@
  *
  * Die Werte werden rekursiv über die Standardwerte gelegt, einzelne Felder
  * genügen also. Die Basis-URL darf mit oder ohne /v1 am Ende angegeben werden.
+ *
+ * Ändert eine Server-Version ihre API-Pfade, kann man sie hier überschreiben
+ * (siehe api/config.php für die Standardwerte), z. B.:
+ *   'lmstudio' => [
+ *       'endpoints' => ['models' => '/api/v2/models'],
+ *   ],
  */
 return [
     'providers' => [
